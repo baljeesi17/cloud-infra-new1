@@ -27,3 +27,13 @@ variable "subnet_address_prefixes" {
   description = "Address prefixes for the Subnet"
   type        = list(string)
 }
+
+variable "subnet2_name" {
+  description = "Name of the second Subnet"
+  type        = string
+}
+
+variable "subnet2_address_prefixes" {
+  description = "Address prefixes for the second Subnet"
+  type        = list(string)
+}
