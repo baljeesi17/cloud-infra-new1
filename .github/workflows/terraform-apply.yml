@@ -1,0 +1,108 @@
+name: "Terraform Apply - Production"
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'environments/**'
+      - 'modules/**'
+
+permissions:
+  id-token: write      # Required for OIDC passwordless authentication
+  contents: read       # Required for Checkout
+
+env:
+  # Global Environment Variables for Azure OIDC Auth
+  ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+  ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+  ARM_USE_OIDC: true
+  TF_IN_AUTOMATION: true
+
+jobs:
+  apply:
+    name: "Terraform Init & Apply"
+    runs-on: ubuntu-latest
+    # Note: GitHub environments can be used here for manual approvals
+    # environment: production 
+    
+    defaults:
+      run:
+        working-directory: environments/dev # Target environment
+
+    steps:
+      # ==========================================
+      # Section 1: Code Checkout
+      # Benefit: Latest code fetch karta hai apply phase ke liye.
+      # ==========================================
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.6"
+
+      # ==========================================
+      # Section 2: Azure Authentication (OIDC)
+      # Benefit: Secure Apply Identity use karke Azure mein login karna.
+      # ==========================================
+      - name: Azure Login - OIDC (Apply Identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.ARM_CLIENT_ID }}
+          tenant-id: ${{ secrets.ARM_TENANT_ID }}
+          subscription-id: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+
+      # ==========================================
+      # Section 3: Terraform Init & Apply
+      # Benefit: Changes ko actual Azure Infra pe provision karta hai
+      # ==========================================
+      - name: Get Terraform State Storage Key
+        run: |
+          STORAGE_KEY=$(az storage account keys list \
+            --resource-group rg-demo-dev-prod \
+            --account-name demostoragedevprod \
+            --query "[0].value" \
+            -o tsv)
+          
+          if [ -z "$STORAGE_KEY" ]; then
+            echo "Failed to retrieve Storage Account key"
+            exit 1
+          fi
+          
+          echo "ARM_ACCESS_KEY=$STORAGE_KEY" >> "$GITHUB_ENV"
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve -input=false
+
+      # ==========================================
+      # Section 4: Infracost (Cost Estimation Post-Apply)
+      # Benefit: Actual apply ke baad cost breakdown ki report banata hai
+      # ==========================================
+      - name: Setup Infracost
+        if: env.INFRACOST_API_KEY != ''
+        continue-on-error: true
+        uses: infracost/actions/setup@v2
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      - name: Run Infracost
+        if: env.INFRACOST_API_KEY != ''
+        continue-on-error: true
+        run: |
+          mkdir -p infracost-reports
+          infracost breakdown --path=. --terraform-var-file=terraform.tfvars --format=json --out-file=infracost-reports/infracost.json
+          infracost breakdown --path=. --terraform-var-file=terraform.tfvars --format=html --out-file=infracost-reports/infracost-report.html
+
+      - name: Upload Infracost Artifact
+        if: env.INFRACOST_API_KEY != '' && always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: infracost-cost-reports-post-apply
+          path: environments/dev/infracost-reports/

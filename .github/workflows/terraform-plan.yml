@@ -1,0 +1,192 @@
+name: "Terraform Plan - CI"
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - 'environments/**'
+      - 'modules/**'
+
+permissions:
+  id-token: write      # Required for OIDC passwordless authentication
+  contents: read       # Required for Checkout
+  pull-requests: write # Required for PR comments (Plan & Infracost)
+
+env:
+  # Global Environment Variables for Azure OIDC Auth
+  ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+  ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+  ARM_USE_OIDC: true
+  TF_IN_AUTOMATION: true
+  INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+
+jobs:
+  plan:
+    name: "Terraform Security Checks & Plan"
+    runs-on: ubuntu-latest
+    
+    defaults:
+      run:
+        working-directory: environments/dev
+
+    steps:
+      # ==========================================
+      # Section 1: Code Checkout & Setup
+      # Benefit: Code ko runner (Ubuntu) par lane aur Terraform tools ko setup karne ke liye.
+      # ==========================================
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.6"
+
+      # ==========================================
+      # Section 2: Code Quality & Linting
+      # Benefit: Ensures code format proper ho aur syntactical mistakes na hon.
+      # (continue-on-error true rakha hai takki pipeline break na ho)
+      # ==========================================
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive ../../
+        continue-on-error: true 
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v4
+
+      - name: Run TFLint
+        run: tflint -f compact
+        continue-on-error: true
+
+      # ==========================================
+      # Section 3: Security Scans (Soft Fail)
+      # Benefit: Misconfigurations & vulnerabilities find karta hai bina PR fail kiye.
+      # (tfsec ki jagah Trivy & Checkov use kiya hai soft limits ke sath)
+      # ==========================================
+      - name: Run Checkov Security Scan
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform
+          soft_fail: true # Soft fail takki error na de
+
+      - name: Run Trivy Vulnerability Scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'config'
+          scan-ref: '.'
+          exit-code: '0' # Exit code 0 means soft fail, error nai dega
+          format: 'table'
+
+      # ==========================================
+      # Section 4: Azure Authentication (OIDC)
+      # Benefit: Securely Azure login karta hai Plan Identity use karke bina keys store kiye.
+      # ==========================================
+      - name: Azure Login - OIDC (Plan Identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.ARM_CLIENT_ID }}
+          tenant-id: ${{ secrets.ARM_TENANT_ID }}
+          subscription-id: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+
+      # ==========================================
+      # Section 5: Terraform Init & Plan
+      # Benefit: Terraform backend init karna aur dry run plan generate karna ke apply ke baad infra kaisa dikhega.
+      # ==========================================
+      - name: Get Terraform State Storage Key
+        run: |
+          STORAGE_KEY=$(az storage account keys list \
+            --resource-group rg-demo-dev-prod \
+            --account-name demostoragedevprod \
+            --query "[0].value" \
+            -o tsv)
+          
+          if [ -z "$STORAGE_KEY" ]; then
+            echo "Failed to retrieve Storage Account key"
+            exit 1
+          fi
+          
+          echo "ARM_ACCESS_KEY=$STORAGE_KEY" >> "$GITHUB_ENV"
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan -input=false -no-color -out=tfplan 2>&1 | tee /tmp/plan_output.txt
+          
+          # Capture output for PR comment (error handle karne ke liye block use kiya)
+          {
+            echo "plan_output<<EOF"
+            cat /tmp/plan_output.txt
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post Terraform Plan to PR
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const planOutput = `${{ steps.plan.outputs.plan_output }}`;
+            const body = `## 🌍 Terraform Plan Results
+            **Plan Status:** ${{ steps.plan.outcome }}
+            
+            <details>
+            <summary>Show Plan Output</summary>
+            
+            \`\`\`terraform
+            ${planOutput}
+            \`\`\`
+            </details>
+            `;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+      # ==========================================
+      # Section 6: Infracost (Cost Estimation)
+      # Benefit: PR review ke waqt costs dikhata hai.
+      # ==========================================
+      - name: Setup Infracost
+        continue-on-error: true
+        uses: infracost/actions/setup@v2
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      - name: Run Infracost
+        continue-on-error: true
+        run: |
+          # Convert terraform plan to JSON for accurate cost calculation
+          terraform show -json tfplan > plan.json
+          
+          mkdir -p infracost-reports
+          infracost breakdown --path=plan.json --format=json --out-file=infracost-reports/infracost.json
+          infracost breakdown --path=plan.json --format=html --out-file=infracost-reports/infracost-report.html
+
+      - name: Post Infracost Comment
+        if: always()
+        continue-on-error: true
+        uses: infracost/actions/comment@v2
+        with:
+          path: environments/dev/infracost-reports/infracost.json
+          behavior: update
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Infracost Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: infracost-cost-reports
+          path: environments/dev/infracost-reports/
