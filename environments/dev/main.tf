@@ -32,3 +32,13 @@ module "subnet" {
   depends_on = [module.vnet]
 }
 
+module "subnet2" {
+  source              = "../../modules/subnet"
+  subnet_name         = var.subnet2_name
+  resource_group_name = module.resource_group.resource_group_name
+  vnet_name           = module.vnet.vnet_name
+  address_prefixes    = var.subnet2_address_prefixes
+
+  depends_on = [module.vnet]
+}
+
